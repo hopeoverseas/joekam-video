@@ -1,19 +1,57 @@
 # Noiz 配音、音效与歌曲
 
-用户选用 Noiz 且已有可用账号时，可用技能附带的 Python 客户端准备配音、声音克隆、音效、带人声的歌曲和翻唱。
+用户选用 Noiz 且已有可用账号时，可用技能附带的 Python 客户端准备声音设计、配音、声音克隆、音效、带人声的歌曲和翻唱。
 这是可选的外部服务：只有用户授权账号、素材和费用后才提交；没有密钥也能离线预览请求。
 服务能力与价格可能变化，使用前核对[音效说明](https://github.com/NoizAI/skills/tree/main/skills/sound-fx)
 和[歌曲与翻唱说明](https://github.com/NoizAI/skills/tree/main/skills/text-to-music)，并确认素材使用权。
-配音和声音克隆的输入、音频返回格式及账号功能，以服务商的[语音合成](https://docs.noiz.ai/api-documentation/text-to-speech)
-和[声音接口](https://docs.noiz.ai/api-documentation/voices)文档为准。
+声音设计、配音和声音克隆的输入、音频返回格式及账号功能，以服务商的[声音设计](https://docs.noiz.ai/api-documentation/voice-design)、
+[语音合成](https://docs.noiz.ai/api-documentation/text-to-speech)和[声音接口](https://docs.noiz.ai/api-documentation/voices)文档为准。
 
 客户端使用服务商的直连接口：音效同步返回结果地址，歌曲和翻唱返回任务编号，需另行查询。
 歌曲模式需要歌词或歌词主题，不是纯器乐模式。`noiz_audio.py` 使用公开 HTTPS 地址作为歌曲参考或翻唱素材，
-不自动上传本地歌曲素材，也不自动识别歌词；配音与声音克隆由另一个客户端 `noiz_voice.py` 处理。
+不自动上传本地歌曲素材，也不自动识别歌词；声音设计、配音与声音克隆由另一个客户端 `noiz_voice.py` 处理。
+
+## 设计声音并试听
+
+使用文字描述、授权图片或两者生成试听。文字描述为 20 至 1000 个字符；
+提供图片前确认用户允许上传。请求可选 `guidance_scale`（0 至 100）和 `loudness`（-1 至 1）：
+
+~~~json
+{
+  "kind": "design",
+  "voice_description": "亲切沉稳的中文讲解声，语速适中、吐字清楚，适合产品介绍视频。",
+  "guidance_scale": 5,
+  "loudness": 0.5
+}
+~~~
+
+也可以将 `picture_path` 设为请求文件旁的图片路径，并按需要保留或省略 `voice_description`：
+
+~~~json
+{
+  "kind": "design",
+  "picture_path": "authorized-portrait.png"
+}
+~~~
+
+此客户端接受非空的 PNG、JPEG、WebP 或 GIF 本地图片，大小不超过 8 MiB，不接受图片 URL。
+从技能目录执行，试听输出目录须尚不存在，任务记录放在该目录之外：
+
+~~~bash
+python3 scripts/noiz_voice.py preview --request /path/to/design.json
+python3 scripts/noiz_voice.py design --request /path/to/design.json --task-file /path/to/design-task.json --output-dir /path/to/new-previews
+~~~
+
+预览不联网、不生成音频；提交会将描述及选用的图片发送给服务商，可能收费。
+成功时客户端保存最多 16 条 WAV 或 MP3 试听及对应的声音 ID（服务有返回时），试听文本由服务决定。
+任务记录不保存描述、图片或音频内容。实际听取各候选后再选择；声音 ID 能否直接用于配音以服务和账号权限为准。
+如果需要把试听用作克隆参考，先确认声音及用途符合服务条款，再按下面的授权克隆流程操作。
+超时或返回异常时，先核对任务记录、试听目录和服务控制台，勿自动重复付费提交。
 
 ## 配音和授权声音克隆
 
-先取得说话人对声音克隆及具体用途的明确授权；提交前再确认用户允许上传样本以及外部服务费用。
+真人声音先取得说话人对声音克隆及具体用途的明确授权；合成声音先确认素材和用途符合服务条款。
+提交前再确认用户允许上传样本以及外部服务费用。
 服务会保存克隆出的声音 ID，音频样本和请求记录可能涉及隐私，应按项目要求保存。
 使用现有声音 ID 生成配音时，`speech` 请求中的文字最长 5000 字符；可选 `speed`、`target_lang` 和 `trim_silence`：
 
@@ -27,7 +65,7 @@
 }
 ~~~
 
-如需克隆声音，将本人的授权录音放在请求文件同一目录，或把 `audio_path` 改成实际路径：
+如需克隆声音，将已获授权的录音放在请求文件同一目录，或把 `audio_path` 改成实际路径：
 
 ~~~json
 {

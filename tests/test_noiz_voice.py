@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import email.policy
 import email.parser
@@ -375,6 +376,253 @@ class NoizVoiceTests(unittest.TestCase):
         self.assertEqual(seen[0][2]["file"], sample)
         self.assertEqual(seen[1][2]["voice_id"], b"local-clone")
         self.assertEqual(self.output.read_bytes(), audio)
+
+    def test_design_preview_is_offline_for_text_picture_and_both(self):
+        picture = self.root / "portrait.png"
+        picture.write_bytes(b"\x89PNG\r\n\x1a\n" + b"test-image")
+        description = "A calm and friendly narrator with clear enunciation."
+        requests = [
+            {"kind": "design", "voice_description": description},
+            {"kind": "design", "picture_path": "portrait.png"},
+            {"kind": "design", "picture_path": "portrait.png", "voice_description": description},
+        ]
+        for payload in requests:
+            with self.subTest(payload=payload):
+                self.write_request(payload)
+                with mock.patch.object(voice, "open_request") as network:
+                    code, output, _ = self.run_command(["preview", "--request", str(self.request)])
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(output)["uses_local_picture"], "picture_path" in payload)
+                self.assertNotIn(description, output)
+                self.assertNotIn("portrait.png", output)
+                network.assert_not_called()
+
+    def test_design_rejects_invalid_inputs_before_network(self):
+        picture = self.root / "wrong.png"
+        picture.write_bytes(b"not an image")
+        large = self.root / "large.png"
+        with large.open("wb") as output:
+            output.truncate(voice.MAX_PICTURE + 1)
+        link = self.root / "link.png"
+        link.symlink_to(picture)
+        description = "A calm and friendly narrator with clear enunciation."
+        requests = [
+            {"kind": "design"},
+            {"kind": "design", "voice_description": "short"},
+            {"kind": "design", "voice_description": "a" * 1001},
+            {"kind": "design", "voice_description": description, "guidance_scale": True},
+            {"kind": "design", "voice_description": description, "guidance_scale": 101},
+            {"kind": "design", "voice_description": description, "loudness": -1.1},
+            {"kind": "design", "voice_description": description, "loudness": float("nan")},
+            {"kind": "design", "picture_path": str(picture)},
+            {"kind": "design", "picture_path": str(large)},
+            {"kind": "design", "picture_path": str(link)},
+            {"kind": "design", "voice_description": description, "api_key": "private"},
+        ]
+        for payload in requests:
+            with self.subTest(payload=payload):
+                self.write_request(payload)
+                with mock.patch.object(voice, "open_request") as network:
+                    code, _, _ = self.run_command(["preview", "--request", str(self.request)])
+                self.assertEqual(code, 1)
+                network.assert_not_called()
+
+    def test_design_text_sends_multipart_and_saves_multiple_previews(self):
+        description = "A calm and friendly narrator with clear enunciation."
+        self.write_request({"kind": "design", "voice_description": description, "guidance_scale": 5, "loudness": 0.5})
+        wav = wave_bytes()
+        mp3 = b"ID3" + bytes(30)
+        response = FakeResponse({"code": 0, "data": {"previews": [
+            {"voice_id": "voice-one", "audio": base64.b64encode(wav).decode()},
+            {"voice_id": "../unsafe-id", "audio": base64.b64encode(mp3).decode()},
+        ], "text": "server sample text"}})
+        output_dir = self.root / "previews"
+        with mock.patch.dict(os.environ, {"NOIZ_API_KEY": "test-secret"}), mock.patch.object(
+            voice, "open_request", return_value=response
+        ) as network:
+            code, output, _ = self.run_command([
+                "design", "--request", str(self.request), "--task-file", str(self.task), "--output-dir", str(output_dir)
+            ])
+        self.assertEqual(code, 0)
+        sent = network.call_args.args[0]
+        self.assertEqual(sent.full_url, "https://noiz.ai/v1/voice-design")
+        self.assertEqual(sent.get_header("Authorization"), "test-secret")
+        parts = parts_of(sent)
+        self.assertEqual(parts["voice_description"].get_payload(decode=True).decode(), description)
+        self.assertEqual(parts["guidance_scale"].get_content().strip(), "5")
+        self.assertNotIn("picture", parts)
+        self.assertEqual((output_dir / "preview-01.wav").read_bytes(), wav)
+        self.assertEqual((output_dir / "preview-02.mp3").read_bytes(), mp3)
+        self.assertEqual(stat.S_IMODE(output_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((output_dir / "preview-01.wav").stat().st_mode), 0o600)
+        self.assertEqual(json.loads(output)["previews"][1]["file"], "preview-02.mp3")
+        record = self.task.read_text()
+        self.assertEqual(json.loads(record)["state"], "completed")
+        self.assertNotIn(description, record)
+        self.assertNotIn("test-secret", record)
+        self.assertNotIn(base64.b64encode(wav).decode(), record)
+
+    def test_design_picture_sends_correct_multipart_field(self):
+        picture = self.root / "portrait.png"
+        contents = b"\x89PNG\r\n\x1a\n" + b"private-image"
+        picture.write_bytes(contents)
+        self.write_request({"kind": "design", "picture_path": "portrait.png"})
+        audio = wave_bytes()
+        response = FakeResponse({"code": 0, "data": {"previews": [
+            {"voice_id": "image-voice", "audio": "data:audio/wav;base64," + base64.b64encode(audio).decode()}
+        ]}})
+        output_dir = self.root / "previews"
+        with mock.patch.dict(os.environ, {"NOIZ_API_KEY": "test-secret"}), mock.patch.object(
+            voice, "open_request", return_value=response
+        ) as network:
+            code, _, _ = self.run_command([
+                "design", "--request", str(self.request), "--task-file", str(self.task), "--output-dir", str(output_dir)
+            ])
+        self.assertEqual(code, 0)
+        parts = parts_of(network.call_args.args[0])
+        self.assertEqual(parts["picture"].get_payload(decode=True), contents)
+        self.assertEqual(parts["picture"].get_filename(), "voice-picture.png")
+        self.assertNotIn("file", parts)
+        self.assertEqual((output_dir / "preview-01.wav").read_bytes(), audio)
+        self.assertNotIn("portrait.png", self.task.read_text())
+
+    def test_design_never_overwrites_existing_output_or_task(self):
+        self.write_request({"kind": "design", "voice_description": "A friendly voice for short product explainers."})
+        output_dir = self.root / "previews"
+        output_dir.mkdir()
+        (output_dir / "keep.txt").write_text("keep")
+        with mock.patch.dict(os.environ, {"NOIZ_API_KEY": "test-secret"}), mock.patch.object(voice, "open_request") as network:
+            code, _, _ = self.run_command([
+                "design", "--request", str(self.request), "--task-file", str(self.task), "--output-dir", str(output_dir)
+            ])
+        self.assertEqual(code, 1)
+        self.assertEqual((output_dir / "keep.txt").read_text(), "keep")
+        self.assertFalse(self.task.exists())
+        network.assert_not_called()
+        (output_dir / "keep.txt").unlink()
+        output_dir.rmdir()
+        self.task.write_text("keep task")
+        with mock.patch.dict(os.environ, {"NOIZ_API_KEY": "test-secret"}), mock.patch.object(voice, "open_request") as network:
+            code, _, _ = self.run_command([
+                "design", "--request", str(self.request), "--task-file", str(self.task), "--output-dir", str(output_dir)
+            ])
+        self.assertEqual(code, 1)
+        self.assertEqual(self.task.read_text(), "keep task")
+        self.assertFalse(output_dir.exists())
+        network.assert_not_called()
+
+    def test_design_task_cannot_be_inside_output_directory(self):
+        self.write_request({"kind": "design", "voice_description": "A friendly voice for short product explainers."})
+        output_dir = self.root / "previews"
+        with mock.patch.dict(os.environ, {"NOIZ_API_KEY": "test-secret"}), mock.patch.object(voice, "open_request") as network:
+            code, _, _ = self.run_command([
+                "design", "--request", str(self.request), "--task-file", str(output_dir / "task.json"),
+                "--output-dir", str(output_dir)
+            ])
+        self.assertEqual(code, 1)
+        self.assertFalse(output_dir.exists())
+        network.assert_not_called()
+
+    def test_design_invalid_response_retains_unconfirmed_record(self):
+        self.write_request({"kind": "design", "voice_description": "A friendly voice for short product explainers."})
+        audio = base64.b64encode(wave_bytes()).decode()
+        responses = [
+            {"previews": []},
+            {"previews": [{"audio": "not base64!"}]},
+            {"previews": [{"audio": audio}, {"audio": "not base64!"}]},
+            {"previews": [{"audio": audio}] * (voice.MAX_DESIGN_PREVIEWS + 1)},
+        ]
+        for index, data in enumerate(responses):
+            with self.subTest(index=index):
+                task = self.root / f"task-{index}.json"
+                output_dir = self.root / f"previews-{index}"
+                with mock.patch.dict(os.environ, {"NOIZ_API_KEY": "test-secret"}), mock.patch.object(
+                    voice, "open_request", return_value=FakeResponse({"code": 0, "data": data})
+                ) as network:
+                    code, _, _ = self.run_command([
+                        "design", "--request", str(self.request), "--task-file", str(task), "--output-dir", str(output_dir)
+                    ])
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(task.read_text())["state"], "submission_unconfirmed")
+                self.assertEqual(list(output_dir.iterdir()), [])
+                network.assert_called_once()
+
+    def test_design_timeout_does_not_retry(self):
+        self.write_request({"kind": "design", "voice_description": "A friendly voice for short product explainers."})
+        output_dir = self.root / "previews"
+        with mock.patch.dict(os.environ, {"NOIZ_API_KEY": "test-secret"}), mock.patch.object(
+            voice, "open_request", side_effect=TimeoutError()
+        ) as network:
+            code, _, err = self.run_command([
+                "design", "--request", str(self.request), "--task-file", str(self.task), "--output-dir", str(output_dir)
+            ])
+        self.assertEqual(code, 1)
+        self.assertIn("勿自动重复提交", err)
+        self.assertEqual(json.loads(self.task.read_text())["state"], "submission_unconfirmed")
+        self.assertEqual(list(output_dir.iterdir()), [])
+        network.assert_called_once()
+
+    def test_design_preserves_file_created_during_request(self):
+        self.write_request({"kind": "design", "voice_description": "A friendly voice for short product explainers."})
+        output_dir = self.root / "previews"
+        def competing_output(*args, **kwargs):
+            (output_dir / "preview-01.wav").write_bytes(b"user file")
+            return FakeResponse({"code": 0, "data": {"previews": [
+                {"audio": base64.b64encode(wave_bytes()).decode()}
+            ]}})
+        with mock.patch.dict(os.environ, {"NOIZ_API_KEY": "test-secret"}), mock.patch.object(
+            voice, "open_request", side_effect=competing_output
+        ):
+            code, _, _ = self.run_command([
+                "design", "--request", str(self.request), "--task-file", str(self.task), "--output-dir", str(output_dir)
+            ])
+        self.assertEqual(code, 1)
+        self.assertEqual((output_dir / "preview-01.wav").read_bytes(), b"user file")
+        self.assertEqual(json.loads(self.task.read_text())["state"], "submission_unconfirmed")
+
+    def test_design_over_local_http(self):
+        seen = []
+        audio = wave_bytes()
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                header = "Content-Type: " + self.headers["Content-Type"] + "\r\nMIME-Version: 1.0\r\n\r\n"
+                message = email.parser.BytesParser(policy=email.policy.default).parsebytes(header.encode() + body)
+                parts = {p.get_param("name", header="content-disposition"): p.get_payload(decode=True)
+                         for p in message.iter_parts()}
+                seen.append((self.path, self.headers.get("Authorization"), parts))
+                result = json.dumps({"code": 0, "data": {"previews": [
+                    {"voice_id": "local-preview", "audio": base64.b64encode(audio).decode()}
+                ]}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+            def log_message(self, format, *args):
+                pass
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        output_dir = self.root / "previews"
+        try:
+            with mock.patch.object(voice, "BASE", f"http://127.0.0.1:{server.server_port}"), mock.patch.dict(
+                os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1", "NOIZ_API_KEY": "test-secret"}
+            ):
+                self.write_request({"kind": "design", "voice_description": "A friendly voice for short product explainers."})
+                code, output, _ = self.run_command([
+                    "design", "--request", str(self.request), "--task-file", str(self.task), "--output-dir", str(output_dir)
+                ])
+                self.assertEqual(code, 0)
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)
+            server.server_close()
+        self.assertEqual(seen[0][0], "/voice-design")
+        self.assertEqual(seen[0][1], "test-secret")
+        self.assertIn("voice_description", seen[0][2])
+        self.assertEqual(json.loads(output)["previews"][0]["voice_id"], "local-preview")
+        self.assertEqual((output_dir / "preview-01.wav").read_bytes(), audio)
 
 
 if __name__ == "__main__":

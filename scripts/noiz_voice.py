@@ -94,11 +94,12 @@ def prepare(path):
     if path.stat().st_size > MAX_REQUEST:
         raise ValueError("请求文件过大。")
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or payload.get("kind") not in ("speech", "clone", "design"):
-        raise ValueError("请求 kind 必须是 speech、clone 或 design。")
+    if not isinstance(payload, dict) or payload.get("kind") not in ("speech", "clone", "design", "one_shot"):
+        raise ValueError("请求 kind 必须是 speech、clone、design 或 one_shot。")
     kind = payload["kind"]
     allowed = {
         "speech": {"kind", "text", "voice_id", "output_format", "speed", "target_lang", "trim_silence"},
+        "one_shot": {"kind", "text", "audio_path", "consent", "output_format", "speed", "target_lang", "trim_silence"},
         "clone": {"kind", "audio_path", "voice_url", "display_name", "denoise", "language", "consent"},
         "design": {"kind", "voice_description", "picture_path", "guidance_scale", "loudness"},
     }
@@ -108,11 +109,21 @@ def prepare(path):
     fields = {key: value for key, value in payload.items()
               if key not in ("kind", "audio_path", "picture_path", "consent")}
     reference = None
-    if kind == "speech":
+    if kind in ("speech", "one_shot"):
         text_value(fields.get("text"), "text", 5000)
-        text_value(fields.get("voice_id"), "voice_id", 200)
-        if any(ord(c) < 32 or ord(c) == 127 for c in fields["voice_id"]):
-            raise ValueError("voice_id 不能包含控制字符。")
+        if kind == "speech":
+            text_value(fields.get("voice_id"), "voice_id", 200)
+            if any(ord(c) < 32 or ord(c) == 127 for c in fields["voice_id"]):
+                raise ValueError("voice_id 不能包含控制字符。")
+        else:
+            if payload.get("consent") is not True:
+                raise ValueError("须确认样本及用途已获授权；真人声音需本人授权，并将 consent 设为 true。")
+            text_value(payload.get("audio_path"), "audio_path", 4096)
+            reference = Path(payload["audio_path"])
+            if not reference.is_absolute():
+                reference = path.parent / reference
+            reference_info(reference)
+            fields["save_voice"] = False
         fields.setdefault("output_format", "wav")
         if fields["output_format"] not in ("wav", "mp3"):
             raise ValueError("output_format 必须是 wav 或 mp3。")
@@ -414,7 +425,7 @@ def design(fields, picture, task_path, output_dir):
     return {"state": "completed", "output_dir": str(output_dir), "previews": result}
 
 
-def speak(fields, task_path, destination):
+def speak(fields, task_path, destination, reference=None):
     if task_path.resolve() == destination.resolve():
         raise ValueError("任务记录和音频输出必须使用不同文件。")
     if destination.exists() or destination.is_symlink():
@@ -423,9 +434,10 @@ def speak(fields, task_path, destination):
         raise ValueError("输出文件扩展名须与 output_format 一致。")
     if not destination.parent.is_dir():
         raise ValueError("输出目录不存在。")
-    body, content_type = multipart(fields)
+    file_part = read_reference(reference) if reference is not None else None
+    body, content_type = multipart(fields, file_part)
     key = api_key()
-    record, original = create_record(task_path, "speech")
+    record, original = create_record(task_path, "one_shot" if reference is not None else "speech")
     fd, temporary = tempfile.mkstemp(prefix=".noiz-voice-audio-", dir=destination.parent)
     try:
         digest = hashlib.sha256()
@@ -475,11 +487,11 @@ def main(argv=None):
     voices.add_argument("--limit", type=int, default=10)
     preview = commands.add_parser("preview", help="Validate a request without network access")
     preview.add_argument("--request", required=True)
-    for action in ("clone", "speak", "design"):
+    for action in ("clone", "speak", "speak-once", "design"):
         command = commands.add_parser(action)
         command.add_argument("--request", required=True)
         command.add_argument("--task-file", required=True)
-        if action == "speak":
+        if action in ("speak", "speak-once"):
             command.add_argument("--output", required=True)
         if action == "design":
             command.add_argument("--output-dir", required=True)
@@ -495,7 +507,7 @@ def main(argv=None):
                 key = "uses_local_picture" if kind == "design" else "uses_local_audio"
                 result = {"kind": kind, "fields": sorted(fields), key: reference is not None}
             else:
-                expected = {"clone": "clone", "speak": "speech", "design": "design"}[args.command]
+                expected = {"clone": "clone", "speak": "speech", "speak-once": "one_shot", "design": "design"}[args.command]
                 if kind != expected:
                     raise ValueError(f"{args.command} 需要 kind 为 {expected} 的请求。")
                 task_path = Path(args.task_file)
@@ -503,13 +515,15 @@ def main(argv=None):
                     result = clone(fields, reference, task_path)
                 elif args.command == "speak":
                     result = speak(fields, task_path, Path(args.output))
+                elif args.command == "speak-once":
+                    result = speak(fields, task_path, Path(args.output), reference)
                 else:
                     result = design(fields, reference, task_path, Path(args.output_dir))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except (ValueError, OSError, ServiceError) as exc:
         print(str(exc), file=sys.stderr)
-        if args.command in ("clone", "speak", "design") and Path(args.task_file).exists():
+        if args.command in ("clone", "speak", "speak-once", "design") and Path(args.task_file).exists():
             print("若任务记录显示 submission_unconfirmed，勿自动重复提交；先检查记录和服务控制台。", file=sys.stderr)
         return 1
 

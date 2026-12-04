@@ -624,6 +624,133 @@ class NoizVoiceTests(unittest.TestCase):
         self.assertEqual(json.loads(output)["previews"][0]["voice_id"], "local-preview")
         self.assertEqual((output_dir / "preview-01.wav").read_bytes(), audio)
 
+    def test_one_shot_preview_is_offline_and_hides_source_details(self):
+        self.write_request({"kind": "one_shot", "audio_path": "sample.wav", "text": "欢迎了解产品。",
+                            "consent": True, "output_format": "wav"})
+        with mock.patch.object(voice, "open_request") as network:
+            code, output, _ = self.run_command(["preview", "--request", str(self.request)])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(output)["uses_local_audio"])
+        self.assertEqual(json.loads(output)["kind"], "one_shot")
+        self.assertNotIn("欢迎了解产品", output)
+        self.assertNotIn("sample.wav", output)
+        network.assert_not_called()
+
+    def test_one_shot_rejects_missing_consent_or_invalid_fields_offline(self):
+        requests = [
+            {"kind": "one_shot", "audio_path": "sample.wav", "text": "hello"},
+            {"kind": "one_shot", "audio_path": "sample.wav", "text": "hello", "consent": 1},
+            {"kind": "one_shot", "text": "hello", "consent": True},
+            {"kind": "one_shot", "audio_path": "missing.wav", "text": "hello", "consent": True},
+            {"kind": "one_shot", "audio_path": "sample.wav", "text": "hello", "consent": True, "voice_id": "other"},
+            {"kind": "one_shot", "audio_path": "sample.wav", "text": "hello", "consent": True, "save_voice": True},
+            {"kind": "one_shot", "audio_path": "sample.wav", "text": "hello", "consent": True, "output_format": "ogg"},
+        ]
+        for payload in requests:
+            with self.subTest(payload=payload):
+                self.write_request(payload)
+                with mock.patch.object(voice, "open_request") as network:
+                    code, _, _ = self.run_command(["preview", "--request", str(self.request)])
+                self.assertEqual(code, 1)
+                network.assert_not_called()
+
+    def test_one_shot_submits_reference_and_returns_audio_without_saving_voice(self):
+        self.write_request({"kind": "one_shot", "audio_path": "sample.wav", "text": "授权的配音内容。",
+                            "consent": True, "output_format": "wav", "speed": 1.1})
+        audio = wave_bytes()
+        with mock.patch.dict(os.environ, {"NOIZ_API_KEY": "test-secret"}), mock.patch.object(
+            voice, "open_request", return_value=FakeResponse(audio, "audio/wav")
+        ) as network:
+            code, output, _ = self.run_command([
+                "speak-once", "--request", str(self.request), "--task-file", str(self.task), "--output", str(self.output)
+            ])
+        self.assertEqual(code, 0)
+        sent = network.call_args.args[0]
+        self.assertEqual(sent.full_url, "https://noiz.ai/v1/text-to-speech")
+        self.assertEqual(sent.get_header("Authorization"), "test-secret")
+        parts = parts_of(sent)
+        self.assertEqual(parts["file"].get_payload(decode=True), self.sample.read_bytes())
+        self.assertEqual(parts["text"].get_payload(decode=True).decode(), "授权的配音内容。")
+        self.assertEqual(parts["save_voice"].get_content().strip(), "false")
+        self.assertNotIn("voice_id", parts)
+        self.assertNotIn("consent", parts)
+        self.assertEqual(self.output.read_bytes(), audio)
+        self.assertEqual(json.loads(output)["state"], "completed")
+        record = self.task.read_text()
+        self.assertEqual(json.loads(record)["kind"], "one_shot")
+        self.assertNotIn("授权的配音内容", record)
+        self.assertNotIn("sample.wav", record)
+        self.assertNotIn("test-secret", record)
+
+    def test_one_shot_timeout_keeps_record_and_does_not_retry(self):
+        self.write_request({"kind": "one_shot", "audio_path": "sample.wav", "text": "A short line.", "consent": True})
+        with mock.patch.dict(os.environ, {"NOIZ_API_KEY": "test-secret"}), mock.patch.object(
+            voice, "open_request", side_effect=TimeoutError()
+        ) as network:
+            code, _, err = self.run_command([
+                "speak-once", "--request", str(self.request), "--task-file", str(self.task), "--output", str(self.output)
+            ])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(self.task.read_text())["state"], "submission_unconfirmed")
+        self.assertIn("勿自动重复提交", err)
+        self.assertFalse(self.output.exists())
+        network.assert_called_once()
+
+    def test_one_shot_preserves_existing_output_before_network(self):
+        self.write_request({"kind": "one_shot", "audio_path": "sample.wav", "text": "A short line.", "consent": True})
+        self.output.write_bytes(b"existing file")
+        with mock.patch.dict(os.environ, {"NOIZ_API_KEY": "test-secret"}), mock.patch.object(voice, "open_request") as network:
+            code, _, _ = self.run_command([
+                "speak-once", "--request", str(self.request), "--task-file", str(self.task), "--output", str(self.output)
+            ])
+        self.assertEqual(code, 1)
+        self.assertEqual(self.output.read_bytes(), b"existing file")
+        self.assertFalse(self.task.exists())
+        network.assert_not_called()
+
+    def test_one_shot_over_local_http_uses_only_speech_endpoint(self):
+        seen = []
+        audio = wave_bytes()
+        sample = self.sample.read_bytes()
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                header = "Content-Type: " + self.headers["Content-Type"] + "\r\nMIME-Version: 1.0\r\n\r\n"
+                message = email.parser.BytesParser(policy=email.policy.default).parsebytes(header.encode() + body)
+                parts = {p.get_param("name", header="content-disposition"): p.get_payload(decode=True)
+                         for p in message.iter_parts()}
+                seen.append((self.path, self.headers.get("Authorization"), parts))
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(audio)))
+                self.end_headers()
+                self.wfile.write(audio)
+            def log_message(self, format, *args):
+                pass
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with mock.patch.object(voice, "BASE", f"http://127.0.0.1:{server.server_port}"), mock.patch.dict(
+                os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1", "NOIZ_API_KEY": "test-secret"}
+            ):
+                self.write_request({"kind": "one_shot", "audio_path": "sample.wav", "text": "Hello", "consent": True})
+                code, _, _ = self.run_command([
+                    "speak-once", "--request", str(self.request), "--task-file", str(self.task), "--output", str(self.output)
+                ])
+                self.assertEqual(code, 0)
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)
+            server.server_close()
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], "/text-to-speech")
+        self.assertEqual(seen[0][1], "test-secret")
+        self.assertEqual(seen[0][2]["file"], sample)
+        self.assertEqual(seen[0][2]["save_voice"], b"false")
+        self.assertNotIn("voice_id", seen[0][2])
+        self.assertEqual(self.output.read_bytes(), audio)
+
 
 if __name__ == "__main__":
     unittest.main()

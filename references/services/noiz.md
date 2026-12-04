@@ -52,7 +52,7 @@ python3 scripts/noiz_voice.py design --request /path/to/design.json --task-file 
 
 真人声音先取得说话人对声音克隆及具体用途的明确授权；合成声音先确认素材和用途符合服务条款。
 提交前再确认用户允许上传样本以及外部服务费用。
-服务会保存克隆出的声音 ID，音频样本和请求记录可能涉及隐私，应按项目要求保存。
+使用 `clone` 创建声音时服务会返回声音 ID；音频样本和请求记录可能涉及隐私，应按项目要求保存。
 使用现有声音 ID 生成配音时，`speech` 请求中的文字最长 5000 字符；可选 `speed`、`target_lang` 和 `trim_silence`：
 
 ~~~json
@@ -83,7 +83,7 @@ python3 scripts/noiz_voice.py design --request /path/to/design.json --task-file 
 从技能目录执行；`voices` 会连接服务，`preview` 只检查请求和本地样本，不上传或生成：
 
 ~~~bash
-python3 scripts/noiz_voice.py voices --type built-in
+python3 scripts/noiz_voice.py voices --type built-in --limit 100
 python3 scripts/noiz_voice.py preview --request /path/to/clone.json
 python3 scripts/noiz_voice.py clone --request /path/to/clone.json --task-file /path/to/clone-task.json
 python3 scripts/noiz_voice.py preview --request /path/to/speech.json
@@ -91,9 +91,38 @@ python3 scripts/noiz_voice.py speak --request /path/to/speech.json --task-file /
 ~~~
 
 克隆成功后，从结果或任务记录取出 `voice_id`，填入配音请求；也可从账号提供的内置或已有声音中选择。
+内置列表以账号实时查询结果为准，可参考服务商的[访客音色 ID](https://docs.noiz.ai/api-documentation/guest)；
+访客白名单与账号实际可用音色不一定相同。
 每次提交必须指定尚不存在的任务记录；配音直接返回音频，输出文件不会覆盖已有文件。
 发生超时或任务记录仍是 `submission_unconfirmed` 时，先检查服务控制台、费用和输出文件，再决定是否重试。
 代码使用环境变量 `NOIZ_API_KEY`，不要把密钥、口播文字或声音样本放入共享的任务记录。
+
+### 使用样本单次配音
+
+只需要一次配音时，可直接使用授权样本与文字，不必先创建声音 ID。此模式发送 `save_voice=false`，
+不请求保存声音；服务如何处理和保留上传数据，以服务条款为准。示例样本路径相对于请求文件：
+
+~~~json
+{
+  "kind": "one_shot",
+  "audio_path": "voice-sample.wav",
+  "text": "欢迎了解我们的产品。",
+  "consent": true,
+  "output_format": "wav"
+}
+~~~
+
+样本须为非空 WAV、MP3 或 M4A 文件，不超过 25 MiB；使用至少 3 秒的清晰单人声音。
+提交前可用 `ffprobe` 或其他可用的媒体工具核对实际时长。离线预览只检查文件类型与大小，
+不检测时长或确认声音质量。下列提交会上传声音样本并可能收费：
+
+~~~bash
+ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 /path/to/voice-sample.wav
+python3 scripts/noiz_voice.py preview --request /path/to/one-shot.json
+python3 scripts/noiz_voice.py speak-once --request /path/to/one-shot.json --task-file /path/to/one-shot-task.json --output /path/to/one-shot.wav
+~~~
+
+如需将声音保存为可复用的 ID，使用前面的 `clone` 流程。无论哪种模式，都先确认说话人授权及用途。
 
 ## 准备音效和歌曲请求
 
